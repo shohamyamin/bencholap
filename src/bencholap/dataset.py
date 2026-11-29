@@ -10,6 +10,8 @@ Every engine and version under test then reads exactly the same Iceberg snapshot
 
 from __future__ import annotations
 
+import datetime
+import decimal
 import importlib
 import re
 import shutil
@@ -28,6 +30,12 @@ from .util import home, log, read_json, run, write_json
 
 DEFAULT_LOADER = "484"
 LOADER_CONFIG = {"query.max-memory-per-node": "5GB", "query.max-memory": "5GB"}
+# Trino stops a write that has more than 100 partitions open in one writer.
+LOADER_CATALOG = {"iceberg": {"iceberg.max-partitions-per-writer": "1000"}}
+# A partitioned write buffers every open partition (about 2.5 MB per partition of a 23-column table), so tables
+# with many partitions (TPC-DS date-partitioned: about 1,800 per fact table) are written in slices of this many
+# partition values: the first slice is a CREATE TABLE AS, the others INSERTs. 1,800 open writers needed more than 5 GB.
+PARTITIONS_PER_SLICE = 200
 
 
 @dataclass(frozen=True)
@@ -166,6 +174,40 @@ def _table_props(tl: benchmarks.TableLayout) -> list[str]:
     return props
 
 
+def _sql_literal(v) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float, decimal.Decimal)):
+        return str(v)
+    if isinstance(v, datetime.datetime):
+        return f"TIMESTAMP '{v.isoformat(sep=' ')}'"
+    if isinstance(v, datetime.date):
+        return f"DATE '{v.isoformat()}'"
+    return "'" + str(v).replace("'", "''") + "'"
+
+
+def _slice_predicates(column: str, values: list, size: int = PARTITIONS_PER_SLICE) -> list[str]:
+    """Row predicates that together select every row once: one range per `size` sorted distinct non-null
+    values of `column`, and the null partition last. A single predicate list means no slicing is needed."""
+    values = sorted(values)
+    if len(values) <= size:
+        return []
+    out = []
+    for i in range(0, len(values), size):
+        lo, hi = values[i], values[min(i + size, len(values)) - 1]
+        out.append(f"{column} BETWEEN {_sql_literal(lo)} AND {_sql_literal(hi)}")
+    return out + [f"{column} IS NULL"]
+
+
+def _partition_slices(q, select: str, tl: benchmarks.TableLayout) -> list[str]:
+    """Slices for a table partitioned by a single plain column with many values, else []."""
+    if len(tl.partitioning) != 1 or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", tl.partitioning[0]):
+        return []
+    col = tl.partitioning[0]
+    rows = q(f"SELECT DISTINCT {col} FROM ({select}) WHERE {col} IS NOT NULL").rows
+    return _slice_predicates(col, [r[0] for r in rows])
+
+
 def build_many(benchmark: str, sf: str, layouts: list[str | None], loaders: dict[str, str] | None = None,
                **kw) -> list[dict]:
     """Build several datasets of one benchmark and scale factor from the same raw data. `layouts` are layout
@@ -223,8 +265,8 @@ def build(benchmark: str, sf: str, layout: str | None = None, loader: str = DEFA
 
     target = target or engine.resolve(loader)
     # Partitioned and sorted writes keep many writers open; give the loader query enough memory.
-    running = engine.start(target, {"config": LOADER_CONFIG}, resources or {"memory": "10g"},
-                           catalogs=("iceberg", "staging"), label="loader")
+    running = engine.start(target, {"config": LOADER_CONFIG, "catalog": LOADER_CATALOG},
+                           resources or {"memory": "10g"}, catalogs=("iceberg", "staging"), label="loader")
     started = time.time()
     try:
         sess = running.session("default", {})
@@ -253,7 +295,17 @@ def build(benchmark: str, sf: str, layout: str | None = None, loader: str = DEFA
             log.info("loading %s.%s (%s)", ds.schema, table, ", ".join(props[2:]) or "no layout properties")
             if tl.row_group_rows:
                 q(f"SET SESSION iceberg.parquet_writer_row_group_max_row_count = {int(tl.row_group_rows)}")
-            q(f"CREATE TABLE iceberg.{ds.schema}.{table} WITH ({', '.join(props)}) AS {select}")
+            target_table = f"iceberg.{ds.schema}.{table}"
+            slices = _partition_slices(q, select, tl)
+            if slices:
+                log.info("%s.%s: writing %d slices of up to %d partition values", ds.schema, table, len(slices),
+                         PARTITIONS_PER_SLICE)
+            for n, pred in enumerate(slices or [None]):
+                part = f"SELECT * FROM ({select}) WHERE {pred}" if pred else select
+                if n == 0:
+                    q(f"CREATE TABLE {target_table} WITH ({', '.join(props)}) AS {part}")
+                else:
+                    q(f"INSERT INTO {target_table} {part}")
             if tl.row_group_rows:
                 q("RESET SESSION iceberg.parquet_writer_row_group_max_row_count")
             if lay.analyze or tl.analyze:
