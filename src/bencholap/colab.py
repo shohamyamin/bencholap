@@ -154,6 +154,9 @@ def run_request(request_file: Path, output: Path, profile: dict, poll_seconds: i
     remote = remote_of(profile)
     if remote is None:
         raise ValueError(f"profile {profile['name']} does not run on Colab")
+    if os.environ.get("GITHUB_ACTIONS") == "true" and not os.environ.get("COLAB_ADC_JSON"):
+        raise RuntimeError("the repository secret COLAB_ADC_JSON is not set, so no Colab runtime can be allocated; "
+                           "see docs/how-to.md, \"Running on Google Colab\"")
     deadline = _deadline()
     work = Path(tempfile.mkdtemp(prefix="bencholap-colab-"))
     # 1. builds need docker: do them here; the VM pulls the images from the cache

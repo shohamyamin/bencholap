@@ -171,3 +171,12 @@ def test_colab_driver_end_to_end(tmp_path, monkeypatch, capsys, exit_code):
     assert (tmp_path / "out" / "colab-logs" / "run.log").exists()     # logs come back on failure too
     assert FakeColab.calls[0] == ("new", {"kind": "colab", "high_mem": True})
     assert FakeColab.calls[-1][0] == "stop"                           # always released
+
+
+def test_colab_needs_the_secret_in_ci(tmp_path, monkeypatch):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.delenv("COLAB_ADC_JSON", raising=False)
+    req = tmp_path / "request.json"
+    req.write_text('{"targets": ["483", "484"]}')
+    with pytest.raises(RuntimeError, match="COLAB_ADC_JSON"):
+        colab.run_request(req, tmp_path / "out", profiles.cluster("colab-highmem"))
