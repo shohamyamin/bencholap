@@ -4,6 +4,7 @@ import io
 import os
 import tarfile
 import time
+import typing
 
 import pytest
 
@@ -90,3 +91,83 @@ def test_colab_profile_and_driver_helpers(tmp_path):
     assert colab._source_targets(req) == ["pr:123", "github:me/trino@x"]
     assert colab._rc("output\n@@bencholap rc=3\n") == 3
     assert colab._rc("no marker") == -1
+
+
+class FakeColab:
+    """Stands in for the Colab CLI: the "VM" is a local directory, code runs in a local Python process with that
+    directory as its working directory (as the Colab kernel runs in /content)."""
+
+    calls: typing.ClassVar[list] = []
+
+    def __init__(self, session, credentials, vm, bin_dir):
+        self.session, self.vm, self.bin_dir = session, vm, bin_dir
+        FakeColab.calls = []
+
+    def new(self, remote):
+        FakeColab.calls.append(("new", remote))
+
+    def python(self, code, timeout=600):
+        import subprocess
+        import sys
+        # a fresh machine: none of the runner's environment (tokens, credentials) is there
+        env = {k: v for k, v in os.environ.items() if k in ("HOME", "LANG", "FAKE_EXIT")}
+        env["PATH"] = f"{self.bin_dir}:{os.environ['PATH']}"
+        return subprocess.run([sys.executable, "-c", code], check=False, cwd=self.vm, env=env, capture_output=True, text=True,
+                              timeout=timeout).stdout
+
+    def upload(self, local, remote):
+        import shutil
+        shutil.copy(local, self.vm / remote)
+
+    def download(self, remote, local):
+        import shutil
+        shutil.copy(self.vm / remote, local)
+
+    def stop(self):
+        FakeColab.calls.append(("stop", self.session))
+
+
+FAKE_UV = r'''#!/bin/bash
+# uv on the fake VM: `uv sync` does nothing, `uv run bencholap request run REQ -o OUT` writes a small result
+[ "$1" = sync ] && exit 0
+out=""; while [ $# -gt 0 ]; do [ "$1" = -o ] && out=$2; shift; done
+echo "12:00:00 INFO round 1/1: baseline-483/default (trino 483)"
+echo "home=$BENCHOLAP_HOME runtime=$BENCHOLAP_RUNTIME remote=$BENCHOLAP_ON_REMOTE token=${GITHUB_TOKEN:-none}"
+sleep 2
+echo "12:00:02 INFO   q01 ok 1000 ms"
+mkdir -p "$out/20261129T120000Z-abc"
+echo '{"run_id": "20261129T120000Z-abc"}' > "$out/20261129T120000Z-abc/result.json"
+echo "## bencholap: 483 vs 484" > "$out/20261129T120000Z-abc/summary.md"
+exit ${FAKE_EXIT:-0}
+'''
+
+
+@pytest.mark.parametrize("exit_code", [0, 3])
+def test_colab_driver_end_to_end(tmp_path, monkeypatch, capsys, exit_code):
+    vm, bin_dir = tmp_path / "vm", tmp_path / "bin"
+    vm.mkdir()
+    bin_dir.mkdir()
+    (bin_dir / "uv").write_text(FAKE_UV)
+    (bin_dir / "uv").chmod(0o755)
+    monkeypatch.setenv("FAKE_EXIT", str(exit_code))
+    monkeypatch.setenv("GITHUB_TOKEN", "must-not-reach-the-vm")
+    monkeypatch.delenv("BENCHOLAP_JOB_STARTED", raising=False)
+    monkeypatch.setattr(colab, "Colab", lambda session, creds: FakeColab(session, creds, vm, bin_dir))
+    req = tmp_path / "request.json"
+    req.write_text('{"targets": ["483", "484"]}')
+    out = tmp_path / "out" / "results"
+    prof = profiles.cluster("colab-highmem")
+    if exit_code:
+        with pytest.raises(RuntimeError, match="exit 3"):
+            colab.run_request(req, out, prof, poll_seconds=1)
+    else:
+        run_dir = colab.run_request(req, out, prof, poll_seconds=1)
+        assert run_dir == out / "20261129T120000Z-abc"
+        assert (run_dir / "summary.md").read_text().startswith("## bencholap")
+    printed = capsys.readouterr().out
+    assert "q01 ok" in printed                                         # the run log is streamed into the job log
+    assert "runtime=process remote=1" in printed and "token=none" in printed
+    assert f"home={vm}/bencholap-home" in printed
+    assert (tmp_path / "out" / "colab-logs" / "run.log").exists()     # logs come back on failure too
+    assert FakeColab.calls[0] == ("new", {"kind": "colab", "high_mem": True})
+    assert FakeColab.calls[-1][0] == "stop"                           # always released

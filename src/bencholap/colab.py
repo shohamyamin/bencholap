@@ -36,8 +36,10 @@ from .util import log
 COLAB_CLI = os.environ.get("BENCHOLAP_COLAB_CLI", "google-colab-cli==0.8.0")
 GPUS = {"T4", "L4", "G4", "A100", "H100"}
 TPUS = {"v5e1", "v6e1"}
-REMOTE_DIR = "/content/bencholap"        # repository checkout on the VM
-REMOTE_HOME = "/content/bencholap-home"  # BENCHOLAP_HOME on the VM
+# Paths on the VM, relative to the kernel's working directory ($UP in the scripts, /content on Colab), which is
+# also where `colab upload` / `colab download` resolve relative paths.
+REMOTE_DIR = "$UP/bencholap"        # repository checkout
+REMOTE_HOME = "$UP/bencholap-home"  # BENCHOLAP_HOME
 MARK = "@@bencholap"
 STALL_NO_ANSWER = 15 * 60     # seconds without an answer from the runtime before the run is given up
 STALL_NO_PROGRESS = 60 * 60   # seconds without a new line in the run log (one query may take long)
@@ -108,8 +110,9 @@ class Colab:
 
 def _bash(script: str) -> str:
     """Python for the kernel that runs a fixed bash script and prints its output and exit code."""
-    return ("import subprocess\n"
-            f"r = subprocess.run(['bash', '-c', {script!r}], capture_output=True, text=True)\n"
+    return ("import os, subprocess\n"
+            f"r = subprocess.run(['bash', '-c', {script!r}], capture_output=True, text=True,\n"
+            "                   env=dict(os.environ, UP=os.getcwd()))\n"
             "print(r.stdout[-20000:]); print(r.stderr[-20000:])\n"
             f"print('{MARK} rc=%d' % r.returncode)\n")
 
@@ -188,18 +191,19 @@ def run_request(request_file: Path, output: Path, profile: dict, poll_seconds: i
         env = {
             "BENCHOLAP_RUNTIME": "process",
             "BENCHOLAP_ON_REMOTE": "1",   # `request run` runs here instead of dispatching again
-            "BENCHOLAP_RESOLVED": "/content/resolved.json",   # source targets resolved on the GitHub runner
+            "BENCHOLAP_RESOLVED": "$UP/resolved.json",   # source targets resolved on the GitHub runner
             "BENCHOLAP_HOME": REMOTE_HOME,
             "BENCHOLAP_MACHINE_LABEL": f"colab:{profile['name']}",
             "BENCHOLAP_REGISTRY_MIRROR": os.environ.get("BENCHOLAP_REGISTRY_MIRROR", "mirror.gcr.io"),
             "BENCHOLAP_IMAGE_CACHE": os.environ.get("BENCHOLAP_IMAGE_CACHE", ""),
             "GITHUB_REPOSITORY": os.environ.get("GITHUB_REPOSITORY", ""),
         }
+        # values are fixed strings or names from reviewed profiles; double quotes keep $UP expanding
         exports = "".join(f"export {k}={json.dumps(v)}\n" for k, v in env.items())
         setup = (
             "set -euo pipefail\n"
-            f"rm -rf {REMOTE_DIR} && mkdir -p {REMOTE_DIR} /content/run\n"
-            f"tar -xzf /content/bundle.tar.gz -C {REMOTE_DIR}\n"
+            f"rm -rf {REMOTE_DIR} && mkdir -p {REMOTE_DIR} \"$UP/run\"\n"
+            f"tar -xzf \"$UP/bundle.tar.gz\" -C {REMOTE_DIR}\n"
             "command -v uv >/dev/null || pip install -q uv\n"
             f"cd {REMOTE_DIR} && uv sync -q\n"
             "nproc; free -g | head -2; grep -m1 'model name' /proc/cpuinfo\n"
@@ -215,8 +219,8 @@ def run_request(request_file: Path, output: Path, profile: dict, poll_seconds: i
             raise RuntimeError(f"only {budget} s left in the job for the run")
         start = (f"{exports}cd {REMOTE_DIR}\n"
                  "setsid nohup bash -c 'timeout " + str(budget) + " uv run bencholap request run "
-                 "/content/request.json -o /content/run/results > /content/run/run.log 2>&1; "
-                 "echo $? > /content/run/exit' >/dev/null 2>&1 &\n")
+                 "\"$UP/request.json\" -o \"$UP/run/results\" > \"$UP/run/run.log\" 2>&1; "
+                 "echo $? > \"$UP/run/exit\"' >/dev/null 2>&1 &\n")
         if _rc(colab.python(_bash(start), timeout=120)) != 0:
             raise RuntimeError("starting the run on Colab failed")
 
@@ -226,11 +230,11 @@ def run_request(request_file: Path, output: Path, profile: dict, poll_seconds: i
         offset, rc = 0, None
         last_answer = last_growth = time.time()
         poll = ("import os\n"
-                f"p='/content/run/run.log'; o={{offset}}\n"
+                f"p='run/run.log'; o={{offset}}\n"
                 "d=open(p,'rb').read() if os.path.exists(p) else b''\n"
                 "print(d[o:o+200000].decode('utf-8','replace'), end='')\n"
                 f"print('\\n{MARK} offset=%d' % min(len(d), o+200000))\n"
-                f"e='/content/run/exit'\n"
+                f"e='run/exit'\n"
                 f"print('{MARK} exit=' + (open(e).read().strip() if os.path.exists(e) else ''))\n")
         while time.time() < deadline + 120:
             time.sleep(poll_seconds)
@@ -258,10 +262,10 @@ def run_request(request_file: Path, output: Path, profile: dict, poll_seconds: i
                 break
         log.info("Colab run finished with exit code %s", rc)
 
-        pack = ("set -e\ncd /content/run\ntouch run.log\nmkdir -p results\n"
+        pack = ("set -e\ncd \"$UP/run\"\ntouch run.log\nmkdir -p results\n"
                 f"mkdir -p logs && cp {REMOTE_HOME}/engines/*/*.log logs/ 2>/dev/null || true\n"
                 f"cp {REMOTE_HOME}/procs/*.log logs/ 2>/dev/null || true\n"
-                "tar -czf /content/out.tar.gz results logs run.log\n")
+                "tar -czf \"$UP/out.tar.gz\" results logs run.log\n")
         try:
             packed = _rc(colab.python(_bash(pack), timeout=600)) == 0
         except (RuntimeError, subprocess.TimeoutExpired) as e:
