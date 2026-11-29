@@ -197,6 +197,10 @@ small wall-time differences; a change counts only when its 95% interval excludes
   (precondition failed)" and the driver waits for a free one (Colab.new).
   mirror.gcr.io sometimes answers 429 for layers it does not have cached; images.py then fetches them from
   Docker Hub.
+- **Tables with many partitions.** Trino stops a write with more than 100 open partitions in a writer, and every
+  open partition buffers its Parquet pages (TPC-DS date-partitioned, about 1,800 partitions per fact table, held 4.6 GB
+  and broke the 5 GB loader limit). The loader raises `iceberg.max-partitions-per-writer` and writes a table partitioned
+  by one plain column with more than 200 values in slices of 200 values (`dataset._partition_slices`).
 - **Image pulls** can hang on slow networks; `BENCHOLAP_TRINO_BASE_IMAGE` makes source and JMH builds use an image
   that is already local (only its JDK is used).
 
