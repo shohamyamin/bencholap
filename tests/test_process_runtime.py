@@ -151,6 +151,7 @@ def test_colab_driver_end_to_end(tmp_path, monkeypatch, capsys, exit_code):
     (bin_dir / "uv").chmod(0o755)
     monkeypatch.setenv("FAKE_EXIT", str(exit_code))
     monkeypatch.setenv("GITHUB_TOKEN", "must-not-reach-the-vm")
+    monkeypatch.setenv("COLAB_ADC_JSON", "{}")   # as in CI; the fake CLI ignores it
     monkeypatch.delenv("BENCHOLAP_JOB_STARTED", raising=False)
     monkeypatch.setattr(colab, "Colab", lambda session, creds: FakeColab(session, creds, vm, bin_dir))
     req = tmp_path / "request.json"
