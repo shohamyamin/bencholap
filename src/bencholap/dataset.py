@@ -28,6 +28,8 @@ from .util import home, log, read_json, run, write_json
 
 DEFAULT_LOADER = "484"
 LOADER_CONFIG = {"query.max-memory-per-node": "5GB", "query.max-memory": "5GB"}
+# Layouts that partition by a column with more than 100 values (TPC-DS date-partitioned) open that many writers.
+LOADER_CATALOG = {"iceberg": {"iceberg.max-partitions-per-writer": "1000"}}
 
 
 @dataclass(frozen=True)
@@ -223,7 +225,7 @@ def build(benchmark: str, sf: str, layout: str | None = None, loader: str = DEFA
 
     target = target or engine.resolve(loader)
     # Partitioned and sorted writes keep many writers open; give the loader query enough memory.
-    running = engine.start(target, {"config": LOADER_CONFIG}, resources or {"memory": "10g"},
+    running = engine.start(target, {"config": LOADER_CONFIG, "catalog": LOADER_CATALOG}, resources or {"memory": "10g"},
                            catalogs=("iceberg", "staging"), label="loader")
     started = time.time()
     try:
